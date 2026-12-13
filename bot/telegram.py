@@ -8,6 +8,10 @@ import httpx
 from .media import MediaError, check
 
 
+class TelegramUnavailable(MediaError):
+    """Retryable HTTP failure reported by Telegram."""
+
+
 class Telegram:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -19,6 +23,8 @@ class Telegram:
         for attempt in range(3):
             # A network timeout after send may mean success. Do not blindly retry uploads.
             response = self.client.post(f'{self.cfg.api_url}/bot{self.cfg.token}/{method}', data=data, files=files)
+            if response.status_code >= 500:
+                raise TelegramUnavailable('Telegram временно недоступен.')
             try:
                 payload = response.json()
             except ValueError:

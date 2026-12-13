@@ -14,9 +14,11 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
+
 from .config import Config
 from .media import Cancelled, MediaError, check, encode_segment, probe, run, segments
-from .telegram import Telegram
+from .telegram import Telegram, TelegramUnavailable
 from .menu import BUTTONS, KEYBOARD, SETTINGS_KEYBOARD
 
 HELP = '''Пришлите видео — отправлю кружки по 60 секунд, по порядку.
@@ -302,10 +304,31 @@ def handler_for(app):
     return Handler
 
 
+def register_delivery(app, method, data):
+    # Both registration operations are safe to retry; never retry uploads here.
+    logger = logging.getLogger(__name__)
+    for delay in (1, 2, 4, 8, 16, None):
+        if app.stop.is_set():
+            return False
+        try:
+            app.api.call(method, data)
+            return True
+        except (httpx.TransportError, TelegramUnavailable) as exc:
+            logger.warning('Telegram registration unavailable (%s); retry in %s',
+                           type(exc).__name__, delay if delay is not None else 'none')
+            if delay is None:
+                raise
+            if app.stop.wait(delay):
+                return False
+    return False
+
+
 def main():
-    logging.basicConfig(level=logging.WARNING, format='%(levelname)s %(message)s')
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     logging.getLogger('httpx').setLevel(logging.CRITICAL)
+    logger = logging.getLogger(__name__)
     cfg = Config.from_env()
+    logger.info('Bot starting; delivery=%s', cfg.delivery)
     app = App(cfg)
     signal.signal(signal.SIGTERM, lambda *_: app.shutdown())
     signal.signal(signal.SIGINT, lambda *_: app.shutdown())
@@ -316,24 +339,34 @@ def main():
         if cfg.delivery == 'webhook':
             server = ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '10000'))), handler_for(app))
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            app.api.call('setWebhook', {'url': cfg.public_url + '/telegram', 'secret_token': cfg.secret,
-                                       'allowed_updates': ['message'], 'max_connections': 1})
+            if not register_delivery(app, 'setWebhook', {
+                    'url': cfg.public_url + '/telegram', 'secret_token': cfg.secret,
+                    'allowed_updates': ['message'], 'max_connections': 1}):
+                return
             app.ready = True
+            logger.info('Telegram webhook registered')
             app.stop.wait()
         else:
-            app.api.call('deleteWebhook', {'drop_pending_updates': False})
-            app.ready = True
+            if not register_delivery(app, 'deleteWebhook', {'drop_pending_updates': False}):
+                return
             offset = 0
             while not app.stop.is_set():
                 try:
                     updates = app.api.call('getUpdates', {'offset': offset, 'timeout': 25,
                                                           'allowed_updates': ['message']})
+                    if not app.ready:
+                        app.ready = True
+                        logger.info('Telegram polling active')
                     for update in updates:
                         app.accept(update)
                         offset = max(offset, update['update_id'] + 1)
                 except Exception:
                     logging.warning('Polling failed; retrying without logging secrets')
                     app.stop.wait(5)
+    except Exception as exc:
+        # Raw transport exceptions can contain the bot token in the URL.
+        logger.error('Bot startup failed (%s)', type(exc).__name__)
+        raise SystemExit(1) from None
     finally:
         app.shutdown()
         if server:
