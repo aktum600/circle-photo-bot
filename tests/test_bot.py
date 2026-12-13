@@ -242,3 +242,34 @@ def test_webhook_auth(cfg):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_startup_retries_transport_without_logging_sensitive_details(caplog):
+    import httpx
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from bot.app import register_delivery
+    from bot.telegram import TelegramUnavailable
+
+    app = SimpleNamespace(stop=Mock(), api=Mock())
+    app.stop.is_set.return_value = app.stop.wait.return_value = False
+    app.api.call.side_effect = [httpx.ConnectError('secret-token'), TelegramUnavailable('secret-url'), None]
+    assert register_delivery(app, 'deleteWebhook', {'drop_pending_updates': False})
+    assert app.api.call.call_count == 3
+    assert [c.args for c in app.stop.wait.call_args_list] == [(1,), (2,)]
+    assert 'ConnectError' in caplog.text
+    assert 'secret-' not in caplog.text
+
+
+def test_startup_does_not_retry_rejected_registration():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from bot.app import register_delivery
+
+    app = SimpleNamespace(stop=Mock(), api=Mock())
+    app.stop.is_set.return_value = False
+    app.api.call.side_effect = MediaError('registration rejected')
+    with pytest.raises(MediaError):
+        register_delivery(app, 'setWebhook', {})
+    app.api.call.assert_called_once()
+    app.stop.wait.assert_not_called()
